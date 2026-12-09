@@ -54,43 +54,64 @@ jobs:
           cd code/build/rdr3
           MSBuild.exe CitizenMP.sln -t:build -restore -p:RestorePackagesConfig=true -p:preferredtoolarchitecture=x64 -p:configuration=release -p:WindowsTargetPlatformVersion=10.0.22621.0 -maxcpucount:4 -v:m -fl1 "-flp1:logfile=errors.log;errorsonly" || { echo '=== errors.log ==='; cat errors.log 2>/dev/null | tail -120; exit 1; }
 
-      - name: Assemble runnable layout (postbuild, CI cleared)
+      - name: Assemble and validate RedM layout
         shell: pwsh
         env:
           CI: ''
         run: |
           Set-Location C:\b
+          $ErrorActionPreference = 'Stop'
           $L = "C:\b\code\bin\rdr3\release"
-          $ErrorActionPreference = 'Continue'
-          Write-Host "=== running run_postbuild.ps1 (UI build + layout) ==="
-          try {
-            & .\code\tools\build\run_postbuild.ps1 -LayoutDir $L -Game rdr3 -Configuration release
-          } catch {
-            Write-Host "postbuild threw (continuing with fallback copies): $_"
+
+          # Use the project-specific rdr3 layout. Do not overlay launcher
+          # or FiveM data on top of it.
+          & .\code\tools\build\run_postbuild.ps1 -LayoutDir $L -Game rdr3 -Configuration release
+
+          # Reject incomplete or incorrectly assembled artifacts.
+          $required = @(
+            'CitiLaunch.exe',
+            'CoreRT.dll',
+            'CitizenGame.dll',
+            'net-base.dll',
+            'components.json',
+            'citizen\ui.zip',
+            'citizen\ui-big.zip',
+            'bin\libcef.dll',
+            'bin\icudtl.dat',
+            'bin\cef\en-US.pak'
+          )
+          foreach ($relative in $required) {
+            $file = Join-Path $L $relative
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Missing required RedM file: $relative"
+            }
+            if ((Get-Item -LiteralPath $file).Length -eq 0) {
+              throw "Empty required RedM file: $relative"
+            }
           }
-          Write-Host "=== fallback: ensure critical static layout present ==="
-          New-Item -ItemType Directory -Force "$L\bin"     | Out-Null
-          New-Item -ItemType Directory -Force "$L\bin\cef" | Out-Null
-          New-Item -ItemType Directory -Force "$L\citizen" | Out-Null
-          Copy-Item -Force -Recurse data\shared\*   "$L\" -ErrorAction SilentlyContinue
-          Copy-Item -Force -Recurse data\client\*   "$L\" -ErrorAction SilentlyContinue
-          Copy-Item -Force -Recurse data\launcher\* "$L\" -ErrorAction SilentlyContinue
-          $cef = Get-ChildItem vendor -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'cef*' } | Select-Object -First 1
-          if ($cef) {
-            Write-Host "CEF at $($cef.FullName)"
-            Copy-Item -Force "$($cef.FullName)\Release\*.dll" "$L\bin\" -ErrorAction SilentlyContinue
-            Copy-Item -Force "$($cef.FullName)\Release\*.bin" "$L\bin\" -ErrorAction SilentlyContinue
-            Copy-Item -Force "$($cef.FullName)\Resources\icudtl.dat" "$L\bin\" -ErrorAction SilentlyContinue
-            Copy-Item -Force "$($cef.FullName)\Resources\*.pak" "$L\bin\cef\" -ErrorAction SilentlyContinue
-            Copy-Item -Force "$($cef.FullName)\Resources\locales\en-US.pak" "$L\bin\cef\" -ErrorAction SilentlyContinue
-          } else { Write-Host "WARNING: no CEF dir found in vendor" }
-          # NOTE: keep 'adhesive' in components.json — under Wine the client auto-substitutes
-          # the open-source 'sticky' component (ComponentLoader.cpp) and shows an "Insecure mode"
-          # notice. Stripping adhesive breaks that substitution (FatalError: Unknown component adhesive).
-          Write-Host "=== layout checks ==="
-          Write-Host ("components.json: " + (Test-Path "$L\components.json"))
-          Write-Host ("citizen\ui.zip:  " + (Test-Path "$L\citizen\ui.zip"))
-          Write-Host ("bin\libcef.dll:  " + (Test-Path "$L\bin\libcef.dll"))
+
+          $expected = Get-FileHash -LiteralPath '.\data\client_rdr\components.json' -Algorithm SHA256
+          $actual = Get-FileHash -LiteralPath "$L\components.json" -Algorithm SHA256
+          if ($expected.Hash -ne $actual.Hash) {
+            throw 'components.json does not match the rdr3 source manifest'
+          }
+          $components = Get-Content -Raw -LiteralPath "$L\components.json" | ConvertFrom-Json
+          if ($components -notcontains 'net:base') {
+            throw 'RedM manifest lacks net:base'
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($relative in @('citizen\ui.zip', 'citizen\ui-big.zip')) {
+            $archive = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $L $relative))
+            try {
+              if ($archive.Entries.Count -eq 0) {
+                throw "Empty UI archive: $relative"
+              }
+            } finally {
+              $archive.Dispose()
+            }
+          }
+          Write-Host "RedM layout validated ($($components.Count) manifest entries)."
 
       - name: List build output
         if: always()
@@ -102,10 +123,10 @@ jobs:
           ls /c/b/code/bin/rdr3/release 2>/dev/null | head -80 || echo "no release dir"
 
       - name: Upload client artifact
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: redm-rdr3-release
+          name: redm-rdr3-v2-release
           path: 'C:\b\code\bin\rdr3\release'
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
